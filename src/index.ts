@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import 'dotenv/config';
+import { createRequire } from 'node:module';
 import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
@@ -408,7 +409,8 @@ async function maybeSaveImage(base64: string, mimeType: string, targetPath?: str
   }
 }
 
-const mcp = new McpServer({ name: MCP_NAME, version: '0.1.0' });
+const { version } = createRequire(import.meta.url)('../package.json') as { version: string };
+const mcp = new McpServer({ name: MCP_NAME, version });
 
 // Tool: generate_image (text-to-image)
 mcp.tool(
