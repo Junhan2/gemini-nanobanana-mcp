@@ -1,0 +1,122 @@
+# Publishes to npm when a version tag such as v1.2.3 is pushed, through npm trusted publishing (OIDC), so no token is
+# stored anywhere and nobody approves a link. The tag must name the version in package.json, and the same checks as CI
+# must pass first. Run by hand from the Actions tab, it takes the same steps and ends in npm publish --dry-run, which
+# sends nothing.
+# On npmjs.com each published package has a trusted publisher naming this repository and this file, with npm publish
+# allowed.
+#
+# The build job installs packages and runs the checks with no publishing rights. Only the publish job can ask for the
+# npm token, and it runs no code from the repository or its dependencies: it takes the packed tarballs and publishes them.
+# Every action is pinned to a commit, so a moved or stolen tag cannot run new code here.
+name: Publish to npm
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+# One release at a time: a second tag waits for the first instead of racing it.
+concurrency:
+  group: publish
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Checks and pack
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          # A release build caches nothing, so a poisoned cache cannot reach it.
+          package-manager-cache: false
+      - run: npm ci
+      - name: Every package is at one version, and the tag names it
+        run: |
+          expected=""
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            expected="${GITHUB_REF_NAME#v}"
+          fi
+          for dir in .; do
+            version=$(node -p "require('./$dir/package.json').version")
+            if [ "$version" != "${expected:-$version}" ]; then
+              echo "::error::$dir is at $version, expected $expected"
+              exit 1
+            fi
+            expected="$version"
+          done
+      - run: npm run typecheck
+      - run: npm run lint
+      - run: npm run build
+      - name: Pack
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/tarballs"
+          for dir in .; do
+            (cd "$dir" && npm pack --pack-destination "$GITHUB_WORKSPACE/tarballs")
+          done
+          ls -l "$GITHUB_WORKSPACE/tarballs"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tarballs
+          path: tarballs/*.tgz
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    name: Publish
+    needs: build
+    runs-on: ubuntu-latest
+    # Up to 15 minutes of waiting for each package to show up on npm.
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: tarballs
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          registry-url: 'https://registry.npmjs.org'
+          package-manager-cache: false
+      # A package goes out only after the packages it needs. npm shows a version minutes after accepting it, and not in
+      # the order it accepted them, so each one is waited for before the next is sent. Without the wait, a package can
+      # be visible while the version it depends on is not, and installing it fails for those minutes.
+      # A version already on npm is skipped, so a run that stopped halfway can be run again, and a manual run on a
+      # released version does not fail (npm rejects even a --dry-run of a version that exists).
+      - name: Publish, or only try it on a manual run
+        run: |
+          echo "npm $(npm --version)"
+          on_npm() { [ -n "$(npm view "$1" version --prefer-online 2>/dev/null)" ]; }
+          for name in gemini-nanobanana-mcp; do
+            file=${name#@}
+            file=${file//\//-}
+            tarball=$(ls "$file"-[0-9]*.tgz)
+            version=${tarball#"$file"-}
+            version=${version%.tgz}
+            if on_npm "$name@$version"; then
+              echo "::notice::$name@$version is already on npm, skipped"
+            elif [ "$GITHUB_EVENT_NAME" = push ]; then
+              npm publish "$tarball"
+              waited=0
+              until on_npm "$name@$version"; do
+                if [ "$waited" -ge 900 ]; then
+                  echo "::error::npm accepted $name@$version but still does not show it after 15 minutes"
+                  exit 1
+                fi
+                sleep 15
+                waited=$((waited + 15))
+              done
+              echo "$name@$version is visible on npm after about ${waited}s"
+            else
+              npm publish "$tarball" --dry-run
+            fi
+          done
