@@ -1,6 +1,6 @@
 {
   "name": "gemini-nanobanana-mcp",
-  "version": "0.1.7",
+  "version": "0.1.8",
   "private": false,
   "description": "Generate images from text with Claude! Easy-to-install MCP server for Google Gemini 2.5 Flash Image generation, editing, and composition.",
   "type": "module",
